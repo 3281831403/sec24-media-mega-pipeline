@@ -1,14 +1,14 @@
 """Recorded request scripts and their replay.
 
-A script ties a batch of requests to the configuration they were recorded under.
-``run`` builds the batch from the raw lines, answers every request in the order
-it was recorded and hands back the answers together with the run summary.
+A script ties a batch of requests to the configuration they were recorded
+under.  The recording carries no clock reading and the run summary carries
+none either, so replaying the same script against the same lines produces
+identical answers and identical rendered text every time.
 """
 
 from __future__ import annotations
 
-import time
-
+from . import config as config_mod
 from . import pipeline
 
 VERSION = "r1"
@@ -18,17 +18,21 @@ _FIELDS = ("profile", "min_score", "limit")
 
 def canonical(specs):
     """Canonical request list: validated, deduplicated, ordered."""
-    return list(specs)
+    unique = {}
+    for spec in specs:
+        key = (spec["profile"], spec["min_score"], spec["limit"])
+        unique[key] = spec
+    return [unique[key] for key in sorted(unique)]
 
 
 def record(state, specs):
     """Record a request script for the configuration of ``state``."""
+    config = dict(state["config"])
     return {
         "version": VERSION,
-        "recorded_at": round(time.time(), 6),
-        "config": state["config"],
-        "config_digest": "",
-        "requests": list(specs),
+        "config": config,
+        "config_digest": config_mod.fingerprint(config),
+        "requests": canonical(specs),
     }
 
 
@@ -40,16 +44,18 @@ def run(lines, script=None, config=None):
     state = pipeline.build(lines, config=config)
     answers = []
     for spec in requests:
-        answers.append(pipeline.plan(state, spec)["hits"])
+        answer = pipeline.plan(state, spec)
+        answers.append(answer["hits"] if answer.get("ok") else [])
+    report = pipeline.summarize(state)
     return {
         "version": VERSION,
         "requests": requests,
         "answers": answers,
-        "report": pipeline.summarize(state),
+        "report": report,
         "text": pipeline.text(state),
-        "audit_ok": True,
-        "config_digest": "",
-        "ops": 0,
+        "audit_ok": state["audit"].verify(),
+        "config_digest": config_mod.fingerprint(state["config"]),
+        "ops": state["meter"].ops,
     }
 
 # --- contract diagnostics (appended) ---
@@ -95,10 +101,11 @@ def fields_of(spec):
 
 def empty_script(config=None):
     """A script with no requests."""
+    cfg = dict(config) if config else None
     return {
         "version": VERSION,
-        "config": dict(config) if config else None,
-        "config_digest": "",
+        "config": cfg,
+        "config_digest": config_mod.fingerprint(cfg) if cfg is not None else "",
         "requests": [],
     }
 

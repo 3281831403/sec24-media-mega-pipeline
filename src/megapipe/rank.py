@@ -1,13 +1,18 @@
 """Completeness scoring and result ordering.
 
-The score is meant to be a percentage of the profile budget that reaches the
-output: the pixel volume of a record times its bitrate over the same product for
-the profile, scaled onto the 0..1000 band.
+A record feeds a profile when its frame is at least as wide and tall as the
+profile asks for.  The completeness score is the sum of three integer parts:
+a frame size part derived from the pixel volume tier, a bitrate part scaled
+against the profile ceiling and a duration part in whole minutes capped at
+sixty.  The result always lands inside the inclusive 0..1000 band.
 
-Ordering is best score first; the asset name breaks a tie.
+Ordering is best score first; the asset name, then the fingerprint, break a
+tie so every ordering is total and reproducible.
 """
 
 from __future__ import annotations
+
+from .normalize import TIER_EDGES
 
 LEVELS = (
     {"name": "p360", "w": 640, "h": 360, "kbps": 900},
@@ -32,24 +37,35 @@ DURATION_CAP = 60
 _DURATION_UNIT = 60000
 
 
+def _tier_of(record):
+    pixels = record["width"] * record["height"]
+    for edge, tier in TIER_EDGES:
+        if pixels >= edge:
+            return tier
+    return 4
+
+
 def feeds(record, level):
     """True when this record can serve the profile at all."""
-    return True
+    return record["width"] >= level["w"] and record["height"] >= level["h"]
 
 
 def score_of(record, level):
     """Completeness score in 0..1000 for one record at one profile."""
-    return round(
-        (record["width"] * record["height"] * record["kbps"])
-        / (level["w"] * level["h"] * level["kbps"])
-        * 900,
-        3,
-    )
+    if not feeds(record, level):
+        return 0
+    size_part = BASE + SIZE_STEP * (4 - record["tier"])
+    rate = record["kbps"] if record["kbps"] < level["kbps"] else level["kbps"]
+    rate_part = (rate * 1000) // level["kbps"] // 2
+    duration_part = record["ms"] // _DURATION_UNIT
+    if duration_part > DURATION_CAP:
+        duration_part = DURATION_CAP
+    return max(0, min(SCORE_MAX, size_part + rate_part + duration_part))
 
 
 def order_key(record, level):
     """Sort key placing the best record first, with a total tie break."""
-    return (-score_of(record, level), record["asset"])
+    return (-score_of(record, level), record["asset"], record["fingerprint"])
 
 # --- contract diagnostics (appended) ---
 

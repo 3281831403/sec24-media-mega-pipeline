@@ -1,14 +1,16 @@
 """Intake for raw asset metadata lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole record.  Later stages assume the six documented segments are present.
+A line is accepted only when it matches the documented contract exactly:
+six pipe separated segments, a well formed asset name, a known container
+spelling and four numeric fields inside their ranges (width and height also
+have to be even).  Anything else is refused with a stable reason code.
 
-Each line is charged one unit for the split.
+Each line is charged one unit for the split, whether it is kept or refused.
 """
 
 from __future__ import annotations
+
+import re
 
 from . import Meter
 
@@ -27,54 +29,63 @@ REASON_CODES = ("bad_fields", "bad_name", "bad_kind", "bad_size", "bad_rate", "b
 
 REASON_SET = frozenset(REASON_CODES)
 
+_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+_NUMBER_PATTERN = re.compile(r"-?[0-9]{1,7}\Z")
+
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
 
 
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def clean_kind(kind):
-    """Normalise a container spelling for display."""
-    return kind.strip()
+    """Normalise a container spelling to its accepted lower case form."""
+    return kind.strip().lower()
 
 
 def check_line(line, kinds=KINDS):
     """Return ``(record_without_id, "")`` or ``(None, reason_code)``."""
+    if not isinstance(line, str):
+        return None, "bad_fields"
     parts = line.strip().split("|")
     if len(parts) != 6:
         return None, "bad_fields"
     name, kind, t1, t2, t3, t4 = parts
-    return (
-        {
-            "asset": name,
-            "container": clean_kind(kind),
-            "width": _number(t1),
-            "height": _number(t2),
-            "kbps": _number(t3),
-            "ms": _number(t4),
-        },
-        "",
-    )
+    if not _NAME_PATTERN.match(name):
+        return None, "bad_name"
+    kind = clean_kind(kind)
+    if kind not in kinds:
+        return None, "bad_kind"
+    values = {}
+    for text, spec in zip((t1, t2, t3, t4), FIELDS):
+        if not _NUMBER_PATTERN.match(text):
+            return None, spec["code"]
+        value = int(text)
+        if spec.get("even") and value % 2:
+            return None, spec["code"]
+        if not spec["min"] <= value <= spec["max"]:
+            return None, spec["code"]
+        values[spec["name"]] = value
+    return {"asset": name, "container": kind, **values}, ""
 
 
 def parse_lines(lines, meter=None, kinds=KINDS):
-    """Split raw lines into records.
+    """Split raw lines into accepted records.
 
     Returns ``(records, reasons)``.  ``reasons`` maps a short code to the number
-    of lines dropped for it; ids are assigned in acceptance order starting at 0.
+    of lines dropped for it.  The temporary intake id follows acceptance order;
+    the canonical stage reassigns the stable id.
     """
     meter = meter if meter is not None else Meter()
+    accepted = tuple(kinds)
     records = []
     reasons = {}
     for line in lines:
         meter.charge(1)
-        payload, code = check_line(line, kinds)
+        payload, code = check_line(line, accepted)
         if payload is None:
             _bump(reasons, code)
             continue
@@ -149,7 +160,7 @@ def kinds_in(lines):
     """Containers mentioned by raw lines, for a quick sanity read."""
     found = set()
     for line in lines:
-        parts = line.strip().split("|")
+        parts = line.strip().split("|") if isinstance(line, str) else []
         if len(parts) == 6:
             found.add(parts[1].strip().lower())
     return tuple(sorted(found))

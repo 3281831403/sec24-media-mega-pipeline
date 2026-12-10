@@ -1,8 +1,14 @@
 """Configuration migration and rollback.
 
 Older runs carry a flat configuration: a store size, a request ceiling, a
-container list and a trace switch.  ``from_v1`` lifts that shape to the current
-schema and ``to_v1`` lowers a current configuration back to it.
+container list and a trace switch.  ``from_v1`` lifts that shape to the
+current schema without touching the original mapping, and ``to_v1`` lowers a
+current configuration back to the old one.  Both directions validate their
+input, so an invalid setting in either schema is refused instead of being
+carried across.
+
+The upgrade adds the new ``top_n`` entry at its documented default; lowering
+drops it again, which makes the round trip field for field identical.
 """
 
 from __future__ import annotations
@@ -13,30 +19,76 @@ V1_KEYS = frozenset({"version", "cache_size", "max_limit", "kinds", "trace"})
 
 V2_KEYS = frozenset(config_mod.DEFAULTS)
 
+V1_DEFAULTS = {
+    "version": 1,
+    "cache_size": 8,
+    "max_limit": 50,
+    "kinds": list(config_mod.DEFAULTS["containers"]),
+    "trace": True,
+}
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_v1(old):
+    if not isinstance(old, dict) or set(old) != V1_KEYS:
+        raise ValueError("bad_config")
+    if old.get("version") != 1:
+        raise ValueError("bad_config")
+    if not _is_int(old["cache_size"]) or not 0 <= old["cache_size"] <= config_mod.CAPACITY_MAX:
+        raise ValueError("bad_config")
+    if not _is_int(old["max_limit"]) or not config_mod.LIMIT_MIN <= old["max_limit"] <= config_mod.LIMIT_MAX_MAX:
+        raise ValueError("bad_config")
+    if not isinstance(old["trace"], bool):
+        raise ValueError("bad_config")
+    kinds = old["kinds"]
+    if not isinstance(kinds, list) or not kinds:
+        raise ValueError("bad_config")
+    if any(not isinstance(name, str) or name not in config_mod.KINDS for name in kinds):
+        raise ValueError("bad_config")
+    if len(set(kinds)) != len(kinds):
+        raise ValueError("bad_config")
+
+
+def _check_v2(new):
+    ok, _reason = config_mod.check(new)
+    if not ok:
+        raise ValueError("bad_config")
+
 
 def from_v1(old):
     """Lift a version one configuration to the current schema."""
-    if not isinstance(old, dict):
-        raise ValueError("bad_config")
-    old["version"] = 2
-    old["capacity"] = old.get("cache_size", 8)
-    old["containers"] = old.get("kinds", list(config_mod.KINDS))
-    return old
+    _check_v1(old)
+    return {
+        "version": 2,
+        "capacity": old["cache_size"],
+        "top_n": config_mod.DEFAULTS["top_n"],
+        "limit_max": old["max_limit"],
+        "audit": old["trace"],
+        "containers": list(old["kinds"]),
+    }
 
 
 def to_v1(new):
     """Lower a current configuration back to the version one shape."""
+    _check_v2(new)
     return {
         "version": 1,
-        "cache": new.get("capacity"),
-        "max_limit": new.get("limit_max"),
-        "kinds": new.get("containers"),
+        "cache_size": new["capacity"],
+        "max_limit": new["limit_max"],
+        "kinds": list(new["containers"]),
+        "trace": new["audit"],
     }
 
 
 def migrate(value):
     """Migrate whichever schema ``value`` is written in."""
-    return from_v1(value)
+    if isinstance(value, dict) and value.get("version") == 1:
+        return from_v1(value)
+    _check_v2(value)
+    return dict(value)
 
 
 def rollback(value):
@@ -49,14 +101,6 @@ def rollback(value):
 # --------------------------------------------------------------------------- #
 # Schema diagnostics.
 # --------------------------------------------------------------------------- #
-
-V1_DEFAULTS = {
-    "version": 1,
-    "cache_size": 8,
-    "max_limit": 50,
-    "kinds": list(config_mod.DEFAULTS["containers"]),
-    "trace": True,
-}
 
 
 def describe():

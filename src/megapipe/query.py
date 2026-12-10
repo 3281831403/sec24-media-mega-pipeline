@@ -1,13 +1,14 @@
 """Request validation and answer assembly.
 
-Validation is kept shallow on purpose: the caller is the entry point, the level
-table already types the target, and a deep check would duplicate the work.
+A request is accepted only when it is a mapping carrying exactly the three
+documented keys with values of the documented types and inside their bands:
+a known profile, an integer score floor in 0..1000 and an integer limit in
+1..limit_max.  Anything else is refused with a stable reason.
 
-Assembly walks the record table, orders the result best first and trims it to
-the limit before the score floor is applied, so a floor never has to look at
-more entries than the caller asked for.
-
-One unit is charged per record examined.
+Assembly walks the posting list of the requested profile instead of scanning
+the table, scores every candidate it needs and caches the ordered list per
+profile and limit; the floor is applied on every read.  One unit is charged
+per record examined, and a cache hit charges nothing.
 """
 
 from __future__ import annotations
@@ -21,14 +22,22 @@ LIMIT_MAX = 50
 _FIELDS = ("profile", "min_score", "limit")
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def validate(spec, limit_max=LIMIT_MAX):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "profile" not in spec:
+    if set(spec) != set(_FIELDS):
         return False, "bad_keys"
-    if spec["profile"] not in rank.LEVEL_BY_NAME:
+    if not isinstance(spec["profile"], str) or spec["profile"] not in rank.LEVEL_BY_NAME:
         return False, "bad_profile"
+    if not _is_int(spec["min_score"]) or not 0 <= spec["min_score"] <= SCORE_MAX:
+        return False, "bad_floor"
+    if not _is_int(spec["limit"]) or not 1 <= spec["limit"] <= limit_max:
+        return False, "bad_limit"
     return True, ""
 
 
@@ -39,28 +48,33 @@ def make_hit(record, profile, score):
         "profile": profile,
         "score": score,
         "kbps": record["kbps"],
-        "tier": record.get("tier", 0),
+        "tier": record["tier"],
     }
 
 
-def run(index, cache, spec, meter=None):
-    """Assemble the hits for a request."""
+def run(index, store, spec, meter=None):
+    """Assemble the hits for a validated request.
+
+    The cache stores, per profile and limit, the ordered candidate list
+    trimmed to that limit; the floor narrows a copy of it on every read.
+    """
     meter = meter if meter is not None else Meter()
     name = spec["profile"]
     limit = spec["limit"]
     floor = spec["min_score"]
     level = rank.LEVEL_BY_NAME[name]
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
+    cached = store.get(spec)
+    if cached is None:
+        cached = []
+        records = index["records"]
+        for record_id in index["postings"][name][:limit]:
             meter.charge(1)
-            hits.append(make_hit(record, name, rank.score_of(record, level)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+            record = records[record_id]
+            cached.append(make_hit(record, name, rank.score_of(record, level)))
+        cached.sort(key=lambda hit: (-hit["score"], hit["id"]))
+        store.put(spec, cached)
+    return [hit for hit in cached if hit["score"] >= floor]
 
 # --- contract diagnostics (appended) ---
 

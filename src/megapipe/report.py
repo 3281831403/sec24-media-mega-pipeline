@@ -1,55 +1,75 @@
 """Run summary.
 
-The summary is the only thing most operators look at, so it stays small and
-flat: counters plus the busiest containers.  It is rendered with a readable
-layout because it is pasted into hand-over tickets, and the wall clock reading
-is kept so a slow run can be spotted without extra tooling.
+The summary is the flat record operators read: the intake counters, the
+filing count, the answer counters, the busiest containers and the audit
+head.  Every value is derived from the run state with no clock reading, so
+the same state always renders to the same bytes.  Rendering is sorted
+compact JSON with ascii output, which is also the canonical form the
+replay checksum compares against.
 """
 
 from __future__ import annotations
 
 import json
-import time
 
 FIELDS = (
     "assets",
+    "ingested",
+    "duplicates",
     "rejected",
+    "reject_reasons",
     "total",
+    "indexed",
     "plans",
     "candidates",
+    "cache_hits",
+    "cache_misses",
     "top_containers",
+    "audit_events",
+    "audit_digest",
     "version",
-    "elapsed_ms",
 )
 
 
 def build(state):
     """Collect the counters for a run."""
     stats = state["stats"]
+    records = state["records"]
+    top_n = int(state["config"].get("top_n", 5))
 
     per_kind = {}
-    for record in state["records"]:
+    for record in records:
         name = record["container"]
         per_kind[name] = per_kind.get(name, 0) + 1
-    busiest = sorted({name for name in per_kind})[:3]
+    busiest = sorted(per_kind.items(), key=lambda entry: (-entry[1], entry[0]))[:top_n]
+    busiest = [[name, count] for name, count in busiest]
 
-    accepted = int(stats.get("accepted", 0))
-    rejected = int(stats.get("rejected", 0))
+    cache = state.get("cache")
+    audit = state.get("audit")
     return {
-        "assets": accepted,
-        "rejected": rejected,
-        "total": accepted + rejected,
+        "assets": len(records),
+        "ingested": int(stats.get("ingested", 0)),
+        "duplicates": int(stats.get("duplicates", 0)),
+        "rejected": int(stats.get("rejected", 0)),
+        "reject_reasons": {
+            code: int(count) for code, count in sorted(stats.get("reject_reasons", {}).items())
+        },
+        "total": int(stats.get("total", 0)),
+        "indexed": int(state["index"].get("indexed", 0)),
         "plans": int(stats.get("plans", 0)),
         "candidates": int(stats.get("candidates", 0)),
-        "top_containers": list(busiest),
-        "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
+        "cache_hits": int(cache.hits) if cache is not None else 0,
+        "cache_misses": int(cache.misses) if cache is not None else 0,
+        "top_containers": busiest,
+        "audit_events": audit.size() if audit is not None else 0,
+        "audit_digest": audit.digest() if audit is not None else "",
+        "version": "2",
     }
 
 
 def render(report):
-    """Render a summary as text."""
-    return json.dumps(report, indent=1)
+    """Render a summary as canonical text."""
+    return json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 # --- contract diagnostics (appended) ---
 

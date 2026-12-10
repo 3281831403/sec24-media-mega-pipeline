@@ -1,14 +1,17 @@
 """Bounded store for assembled answers.
 
-The key of an entry is the profile and the limit: the two things that decide how
-long an answer may be.  When the store is full one resident is dropped so a
-burst of distinct requests cannot grow it without bound; picking the victim at
-random keeps admission unbiased when the popularity of requests shifts.
+The store keeps, per profile and limit, the ordered candidate list assembled
+from the posting list and trimmed to that limit; the score floor is applied
+again on every read, so it never needs an entry of its own.  Admission is
+strict: a closed store (capacity zero) never holds anything, and a full
+store evicts the least recently used resident before the new one enters.
 
-Values are handed back exactly as they were stored.
+Values are handed back as copies, so a caller can never mutate a resident.
 """
 
 from __future__ import annotations
+
+from collections import OrderedDict
 
 
 class Cache:
@@ -16,35 +19,43 @@ class Cache:
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
-        self._data = {}
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        """Entry key for a request."""
+        """Entry key for a request: the profile and the answer length."""
+        if not isinstance(spec, dict):
+            return None
         return (spec.get("profile"), spec.get("limit"))
 
     def get(self, spec):
         key = self.key_of(spec)
         if key in self._data:
             self.hits += 1
-            return self._data[key]
+            self._data.move_to_end(key)
+            return [dict(hit) for hit in self._data[key]]
         self.misses += 1
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(victims[0])
-        self._data[key] = value
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._data[key] = [dict(hit) for hit in value]
+            return
+        while len(self._data) >= self.capacity:
+            self._data.popitem(last=False)
+        self._data[key] = [dict(hit) for hit in value]
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return list(self._data)
 
     def clear(self):
         self._data.clear()
@@ -62,7 +73,7 @@ class Cache:
 def describe():
     """The store contract as a plain mapping."""
     return {
-        "key": ("profile", "min_score", "limit"),
+        "key": ("profile", "limit"),
         "capacity_default": 8,
         "admission": "least recently used",
         "stats": ("hits", "misses", "size"),

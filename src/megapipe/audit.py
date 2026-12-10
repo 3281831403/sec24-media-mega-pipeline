@@ -1,12 +1,16 @@
 """Append only audit trail.
 
-Every entry records what happened and what it was about.  The trail is kept as a
-plain list so it can be inspected, sliced and printed without any decoding step;
-a digest is reserved for a later version.
+Every entry records its sequence number, its kind, its payload, the digest of
+the previous entry and its own digest.  Each digest chains into the previous
+one, so editing, reordering, deleting or swapping an entry breaks the chain
+and :meth:`AuditLog.verify` reports it.  Payloads are canonicalised to
+sorted compact JSON before hashing, which keeps the trail independent of key
+insertion order.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 GENESIS = "0000000000000000"
@@ -24,20 +28,32 @@ def canonical(kind, data):
     )
 
 
+def _digest(seq, kind, data, prev):
+    text = "%d|%s|%s" % (seq, prev, canonical(kind, data))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:DIGEST_SIZE]
+
+
 class AuditLog:
     """A trail of the events of one run."""
 
     def __init__(self):
         self.events = []
+        self._head = GENESIS
 
     def append(self, kind, data):
-        """Append one entry."""
-        self.events.append({"kind": kind, "data": data})
-        return ""
+        """Append one entry and return its digest."""
+        seq = len(self.events)
+        prev = self._head
+        digest = _digest(seq, kind, data, prev)
+        self.events.append(
+            {"seq": seq, "kind": kind, "data": data, "prev": prev, "digest": digest}
+        )
+        self._head = digest
+        return digest
 
     def digest(self):
         """Head digest of the trail."""
-        return ""
+        return self._head
 
     def size(self):
         return len(self.events)
@@ -46,8 +62,22 @@ class AuditLog:
         return [event["kind"] for event in self.events]
 
     def verify(self):
-        """Recompute the whole chain."""
-        return True
+        """Recompute the whole chain; ``False`` when any entry was disturbed.
+
+        Editing, reordering, swapping or deleting an entry all break either a
+        recomputed link or the independently remembered head digest.
+        """
+        prev = GENESIS
+        for position, event in enumerate(self.events):
+            if event.get("seq") != position:
+                return False
+            if event.get("prev") != prev:
+                return False
+            expected = _digest(position, event.get("kind"), event.get("data"), prev)
+            if event.get("digest") != expected:
+                return False
+            prev = event["digest"]
+        return prev == self._head
 
 # --- contract diagnostics (appended) ---
 

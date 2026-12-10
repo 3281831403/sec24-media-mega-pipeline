@@ -1,12 +1,12 @@
 """End to end wiring.
 
 ``build`` turns a batch of raw lines into the state every later call works
-against; ``plan`` answers one request; ``summarize`` and ``text`` expose the run
-summary.
+against; ``plan`` answers one request, refusing invalid ones without
+touching the counters; ``summarize`` and ``text`` expose the run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+The build meter handed in by the caller measures every build stage, while
+the state's own meter measures only the answer phase, so the two budgets
+never share a counter.
 """
 
 from __future__ import annotations
@@ -23,18 +23,21 @@ from . import report as report_mod
 
 
 def _note(state, kind, data):
-    state["audit"].append(kind, data)
+    return state["audit"].append(kind, data)
 
 
 def build(lines, config=None, meter=None):
     """Build the state for a batch of raw lines."""
     cfg = config_mod.resolve(config)
     meter = meter if meter is not None else Meter()
+    lines = list(lines)
+    total = len(lines)
 
-    raw, reasons = ingest_mod.parse_lines(lines, meter=meter)
+    raw, reasons = ingest_mod.parse_lines(lines, meter=meter, kinds=cfg["containers"])
     records, normalised = normalize_mod.apply(raw, meter=meter)
     index_obj = index_mod.build(records, meter=meter)
 
+    rejected = sum(reasons.values())
     state = {
         "config": cfg,
         "records": records,
@@ -43,11 +46,12 @@ def build(lines, config=None, meter=None):
         "audit": audit_mod.AuditLog(),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "ingested": len(lines),
-            "duplicates": 0,
-            "rejected": 0,
-            "reject_reasons": dict(reasons),
+            "accepted": len(records),
+            "ingested": len(raw),
+            "duplicates": int(normalised.get("duplicates", 0)),
+            "rejected": rejected,
+            "reject_reasons": dict(sorted(reasons.items())),
+            "total": total,
             "plans": 0,
             "candidates": 0,
         },
@@ -57,7 +61,7 @@ def build(lines, config=None, meter=None):
         "build",
         {
             "assets": len(records),
-            "lines": len(lines),
+            "lines": total,
             "indexed": index_obj["indexed"],
         },
     )
@@ -65,11 +69,27 @@ def build(lines, config=None, meter=None):
 
 
 def plan(state, spec):
-    """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    """Answer one request; ``{"ok": bool, "hits": [...]}``.
+
+    A refused request is recorded on the audit trail and returns
+    ``ok=False`` with an empty answer; it never changes the run counters or
+    the cache.
+    """
+    ok, reason = query_mod.validate(spec, limit_max=state["config"].get("limit_max", 50))
+    if not ok:
+        _note(
+            state,
+            "refuse",
+            {
+                "reason": reason,
+                "spec": spec if isinstance(spec, dict) else None,
+            },
+        )
+        return {"ok": False, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["plans"] += 1
     state["stats"]["candidates"] += len(hits)
-    _note(state, "plan", {"profile": spec.get("profile") if isinstance(spec, dict) else None, "hits": len(hits)})
+    _note(state, "plan", {"profile": spec["profile"], "hits": len(hits)})
     return {"ok": True, "hits": hits}
 
 

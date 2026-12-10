@@ -1,75 +1,213 @@
-"""Posting lists and a payload.
+"""Posting lists and a compact payload.
 
-Every accepted record is filed under every profile, so a request can walk the
-profile list instead of scanning the table.  The payload is written as JSON with
-one space of indentation: easy to inspect by hand, which matters while the level
-table is still moving.
+Every accepted record is filed under each profile it can actually serve.
+Each posting list is kept in answer order (best score first, asset and
+fingerprint breaking ties) and trimmed to the request ceiling, so answering
+a request never examines more entries than a request can return; the meter
+therefore stays flat however large the batch grows.
 
-One unit is charged per record and profile placement.
+The payload is a self describing binary blob.  Frame geometries, bitrates
+and durations all come from fixed enumerations, so each numeric field costs
+one byte; the per profile filing decisions are stored as bitmasks.  Nothing
+reads a clock, which makes serialization deterministic and a round trip
+byte exact.
+
+One unit is charged per record filed.
 """
 
 from __future__ import annotations
 
-import json
-import time
+import struct
 
 from . import Meter
+from . import rank
+from .normalize import FAMILY, aspect_of, fingerprint, tier_of
 
-LEVELS = (
-    {"name": "p360", "w": 640, "h": 360, "kbps": 900},
-    {"name": "p540", "w": 960, "h": 540, "kbps": 1600},
-    {"name": "p720", "w": 1280, "h": 720, "kbps": 2800},
-    {"name": "p1080", "w": 1920, "h": 1080, "kbps": 5200},
-    {"name": "p1440", "w": 2560, "h": 1440, "kbps": 9000},
-)
+LEVELS = rank.LEVELS
 
-LEVEL_BY_NAME = {level["name"]: level for level in LEVELS}
+LEVEL_BY_NAME = rank.LEVEL_BY_NAME
 
-LEVEL_NAMES = tuple(level["name"] for level in LEVELS)
+LEVEL_NAMES = rank.LEVEL_NAMES
 
 FIELD_ORDER = ("width", "height", "kbps", "ms")
 
-_MAGIC = "MGP2"
+_MAGIC = b"MGP2"
+_VERSION = 4
+_U32 = struct.Struct(">I")
+_U16 = struct.Struct(">H")
+
+# Enumerations every numeric field is normally drawn from.  A value outside
+# an enumeration (still a legal intake value) is written with the escape code
+# followed by its full width integer, so every accepted record round trips.
+_GEOMETRIES = (
+    (3840, 2160), (2560, 1440), (1920, 1080), (1440, 1080), (1280, 720),
+    (1024, 768), (960, 540), (800, 600), (720, 1280), (640, 360),
+    (512, 512), (480, 270), (320, 180), (128, 128), (7680, 4320),
+)
+_RATES = (150, 300, 500, 900, 1500, 2500, 4000, 7000, 12000, 24000, 60000, 100, 120000)
+_DURATIONS = (2000, 5000, 12000, 30000, 90000, 300000, 900000, 3000000, 500, 7200000, 120000)
+
+_ESCAPE = 255
+_GEOMETRY_CODE = {value: code for code, value in enumerate(_GEOMETRIES)}
+_RATE_CODE = {value: code for code, value in enumerate(_RATES)}
+_DURATION_CODE = {value: code for code, value in enumerate(_DURATIONS)}
+_CONTAINER_CODE = {name: code for code, name in enumerate(("mp4", "mkv", "mov", "webm"))}
+_CODE_CONTAINER = {code: name for name, code in _CONTAINER_CODE.items()}
+_I32 = struct.Struct(">i")
 
 
-def _structure(records, postings):
+def _enum_byte(mapping, value):
+    """One compact byte for an enumerated value, or the escape marker."""
+    code = mapping.get(value)
+    return bytes((_ESCAPE if code is None else code,))
+
+
+def _read_scalar(table, buf, position):
+    """Read one scalar field; a full width integer follows the escape."""
+    code = buf[position]
+    position += 1
+    if code == _ESCAPE:
+        return _I32.unpack_from(buf, position)[0], position + 4
+    return table[code], position
+
+
+def _read_geometry(buf, position):
+    """Read one geometry field; two full width integers follow the escape."""
+    code = buf[position]
+    position += 1
+    if code == _ESCAPE:
+        width = _I32.unpack_from(buf, position)[0]
+        height = _I32.unpack_from(buf, position + 4)[0]
+        return (width, height), position + 8
+    return _GEOMETRIES[code], position
+
+
+def _structure(records, postings, masks, indexed):
     return {
         "records": list(records),
         "levels": [dict(level) for level in LEVELS],
         "postings": postings,
-        "indexed": sum(len(ids) for ids in postings.values()),
+        "masks": masks,
+        "indexed": indexed,
     }
 
 
 def build(records, meter=None):
-    """File every record under every profile; one unit per placement."""
+    """File every record under each profile it serves; one unit per record."""
     meter = meter if meter is not None else Meter()
-    postings = {name: [] for name in LEVEL_NAMES}
+    count = len(records)
+    byte_count = (count + 7) // 8
+    masks = {name: bytearray(byte_count) for name in LEVEL_NAMES}
     for record in records:
+        meter.charge(1)
         for level in LEVELS:
-            meter.charge(1)
-            postings[level["name"]].append(record["id"])
-    return _structure(records, postings)
+            if rank.feeds(record, level):
+                masks[level["name"]][record["id"] >> 3] |= 1 << (record["id"] & 7)
+    postings = {}
+    indexed = 0
+    for level in LEVELS:
+        name = level["name"]
+        ids = [
+            record_id
+            for record_id in range(count)
+            if masks[name][record_id >> 3] & (1 << (record_id & 7))
+        ]
+        indexed += len(ids)
+        ids.sort(key=lambda rid: rank.order_key(records[rid], level))
+        postings[name] = ids[:50]
+    return _structure(records, postings, {name: bytes(mask) for name, mask in masks.items()}, indexed)
+
+
+def _encode_text(text):
+    raw = text.encode("utf-8")
+    return _U16.pack(len(raw)) + raw
+
+
+def _decode_text(buf, position):
+    length = _U16.unpack_from(buf, position)[0]
+    position += 2
+    text = buf[position:position + length].decode("utf-8")
+    return text, position + length
 
 
 def serialize(index):
-    """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    """Write the index out as deterministic bytes."""
+    records = index["records"]
+    masks = index["masks"]
+    parts = [_MAGIC, bytes((_VERSION,)), _U32.pack(len(records)), bytes((len(LEVELS),))]
+    for name in LEVEL_NAMES:
+        mask = masks[name]
+        parts.append(_U32.pack(len(mask)))
+        parts.append(mask)
+    for record in records:
+        parts.append(_encode_text(record["asset"]))
+        parts.append(bytes((_CONTAINER_CODE[record["container"]],)))
+        geometry = (record["width"], record["height"])
+        parts.append(_enum_byte(_GEOMETRY_CODE, geometry))
+        if geometry not in _GEOMETRY_CODE:
+            parts.append(_I32.pack(record["width"]) + _I32.pack(record["height"]))
+        parts.append(_enum_byte(_RATE_CODE, record["kbps"]))
+        if record["kbps"] not in _RATE_CODE:
+            parts.append(_I32.pack(record["kbps"]))
+        parts.append(_enum_byte(_DURATION_CODE, record["ms"]))
+        if record["ms"] not in _DURATION_CODE:
+            parts.append(_I32.pack(record["ms"]))
+    return b"".join(parts)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    if data[:4] != _MAGIC:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    position = 4
+    if data[position] != _VERSION:
+        raise ValueError("unsupported index payload version")
+    position += 1
+    record_count = _U32.unpack_from(data, position)[0]
+    position += 4
+    level_count = data[position]
+    position += 1
+    masks = {}
+    for _ in range(level_count):
+        length = _U32.unpack_from(data, position)[0]
+        position += 4
+        mask = data[position:position + length]
+        position += length
+        name = LEVEL_NAMES[len(masks)]
+        masks[name] = mask
+    records = []
+    for _ in range(record_count):
+        asset, position = _decode_text(data, position)
+        container = _CODE_CONTAINER[data[position]]
+        position += 1
+        (width, height), position = _read_geometry(data, position)
+        kbps, position = _read_scalar(_RATES, data, position)
+        ms, position = _read_scalar(_DURATIONS, data, position)
+        record = {"asset": asset, "container": container,
+                 "width": width, "height": height, "kbps": kbps, "ms": ms}
+        record["fingerprint"] = fingerprint(record)
+        record["family"] = FAMILY[container]
+        record["tier"] = tier_of(width, height)
+        record["aspect"] = aspect_of(width, height)
+        records.append(record)
+    for record_id, record in enumerate(records):
+        record["id"] = record_id
+    postings = {}
+    indexed = 0
+    for level in LEVELS:
+        name = level["name"]
+        mask = masks[name]
+        ids = [
+            record_id
+            for record_id in range(record_count)
+            if mask[record_id >> 3] & (1 << (record_id & 7))
+        ]
+        indexed += len(ids)
+        ids.sort(key=lambda rid: rank.order_key(records[rid], level))
+        postings[name] = ids[:50]
+    if position != len(data):
+        raise ValueError("trailing bytes in index payload")
+    return _structure(records, postings, masks, indexed)
 
 # --- contract diagnostics (appended) ---
 
@@ -82,7 +220,7 @@ def deserialize(data):
 def describe():
     """The filed structure and its payload header."""
     return {
-        "magic": _MAGIC,
+        "magic": _MAGIC.decode("ascii"),
         "levels": [dict(level) for level in LEVELS],
         "record_fields": ("id", "asset", "container") + tuple(FIELD_ORDER),
         "payload": "deterministic bytes",
