@@ -2,11 +2,14 @@
 
 Every entry records what happened and what it was about.  The trail is kept as a
 plain list so it can be inspected, sliced and printed without any decoding step;
-a digest is reserved for a later version.
+each entry also carries the sequence number, the digest of the entry before it
+and its own digest, so any edit, reorder, deletion or swap is visible on
+:meth:`AuditLog.verify`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 GENESIS = "0000000000000000"
@@ -24,6 +27,11 @@ def canonical(kind, data):
     )
 
 
+def _digest(seq, kind, data, prev):
+    text = "%d|%s|%s" % (seq, prev, canonical(kind, data))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:DIGEST_SIZE]
+
+
 class AuditLog:
     """A trail of the events of one run."""
 
@@ -32,12 +40,19 @@ class AuditLog:
 
     def append(self, kind, data):
         """Append one entry."""
-        self.events.append({"kind": kind, "data": data})
-        return ""
+        seq = len(self.events)
+        prev = self.events[-1]["digest"] if self.events else GENESIS
+        digest = _digest(seq, kind, data, prev)
+        self.events.append(
+            {"seq": seq, "kind": kind, "data": data, "prev": prev, "digest": digest}
+        )
+        return digest
 
     def digest(self):
         """Head digest of the trail."""
-        return ""
+        if not self.events:
+            return GENESIS
+        return self.events[-1]["digest"]
 
     def size(self):
         return len(self.events)
@@ -47,6 +62,21 @@ class AuditLog:
 
     def verify(self):
         """Recompute the whole chain."""
+        running = GENESIS
+        for position, event in enumerate(self.events):
+            if not isinstance(event, dict):
+                return False
+            if event.get("seq") != position:
+                return False
+            if event.get("prev") != running:
+                return False
+            kind = event.get("kind")
+            data = event.get("data")
+            digest = event.get("digest")
+            expected = _digest(position, kind, data, running)
+            if digest != expected:
+                return False
+            running = digest
         return True
 
 # --- contract diagnostics (appended) ---

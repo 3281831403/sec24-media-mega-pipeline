@@ -10,6 +10,7 @@ One unit is charged per accepted record handed in.
 
 from __future__ import annotations
 
+import hashlib
 from math import gcd
 
 from . import Meter
@@ -34,24 +35,42 @@ _IDENTITY = ("asset", "container", "width", "height", "kbps", "ms")
 
 def tier_of(width, height):
     """Size tier, zero for the largest frames and four for the smallest."""
-    return 0
+    pixels = width * height
+    for edge, tier in TIER_EDGES:
+        if pixels >= edge:
+            return tier
+    return 4
 
 
 def aspect_of(width, height):
     """Reduced aspect label for a frame size."""
+    if width <= 0 or height <= 0:
+        return "other"
+    divisor = gcd(width, height)
+    w = width // divisor
+    h = height // divisor
+    if w == 16 and h == 9:
+        return "16:9"
+    if w == 4 and h == 3:
+        return "4:3"
+    if w == 9 and h == 16:
+        return "9:16"
+    if w == 1 and h == 1:
+        return "1:1"
     return "other"
 
 
 def fingerprint(record):
     """Short stable identifier for the identifying fields of a record."""
-    return "%06d" % int(record.get("id", 0))
+    text = "|".join(str(record[name]) for name in _IDENTITY)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
 def decorate(record):
     """Return a copy of ``record`` carrying the derived fields."""
     out = dict(record)
     out["fingerprint"] = fingerprint(out)
-    out["family"] = out["container"]
+    out["family"] = FAMILY[out["container"]]
     out["tier"] = tier_of(out["width"], out["height"])
     out["aspect"] = aspect_of(out["width"], out["height"])
     return out
@@ -65,11 +84,21 @@ def apply(records, meter=None):
     over the canonical order starting at zero.
     """
     meter = meter if meter is not None else Meter()
+    seen = set()
     kept = []
+    duplicates = 0
     for record in records:
-        meter.charge(1)
-        kept.append(decorate(record))
-    return kept, {"duplicates": 0}
+        row = decorate(record)
+        key = row["fingerprint"]
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        kept.append(row)
+    kept.sort(key=lambda row: (row["fingerprint"], row["asset"]))
+    for position, row in enumerate(kept):
+        row["id"] = position
+    return kept, {"duplicates": duplicates}
 
 # --- contract diagnostics (appended) ---
 

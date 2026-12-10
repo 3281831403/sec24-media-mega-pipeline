@@ -3,13 +3,20 @@
 A script ties a batch of requests to the configuration they were recorded under.
 ``run`` builds the batch from the raw lines, answers every request in the order
 it was recorded and hands back the answers together with the run summary.
+
+Nothing in a recorded script reads the wall clock: the same lines and the same
+requests always replay to the same answers and the same rendered text.
 """
 
 from __future__ import annotations
 
-import time
+import hashlib
+import json
 
+from . import cache as cache_mod
+from . import config as config_mod
 from . import pipeline
+from . import query
 
 VERSION = "r1"
 
@@ -18,17 +25,36 @@ _FIELDS = ("profile", "min_score", "limit")
 
 def canonical(specs):
     """Canonical request list: validated, deduplicated, ordered."""
-    return list(specs)
+    seen = set()
+    kept = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        ok, _ = query.validate(spec)
+        if not ok:
+            continue
+        key = (spec["profile"], spec["min_score"], spec["limit"])
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append({"profile": spec["profile"], "min_score": spec["min_score"], "limit": spec["limit"]})
+    kept.sort(key=lambda spec: (spec["profile"], spec["min_score"], spec["limit"]))
+    return kept
+
+
+def _digest(config):
+    text = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
 def record(state, specs):
     """Record a request script for the configuration of ``state``."""
+    config = dict(state["config"])
     return {
         "version": VERSION,
-        "recorded_at": round(time.time(), 6),
-        "config": state["config"],
-        "config_digest": "",
-        "requests": list(specs),
+        "config": config,
+        "config_digest": _digest(config),
+        "requests": canonical(specs),
     }
 
 
@@ -41,15 +67,16 @@ def run(lines, script=None, config=None):
     answers = []
     for spec in requests:
         answers.append(pipeline.plan(state, spec)["hits"])
+    report = pipeline.summarize(state)
     return {
         "version": VERSION,
         "requests": requests,
         "answers": answers,
-        "report": pipeline.summarize(state),
+        "report": report,
         "text": pipeline.text(state),
-        "audit_ok": True,
-        "config_digest": "",
-        "ops": 0,
+        "audit_ok": state["audit"].verify(),
+        "config_digest": _digest(state["config"]),
+        "ops": state["meter"].ops,
     }
 
 # --- contract diagnostics (appended) ---

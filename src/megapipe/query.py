@@ -25,10 +25,17 @@ def validate(spec, limit_max=LIMIT_MAX):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "profile" not in spec:
+    if set(spec) != set(_FIELDS):
         return False, "bad_keys"
-    if spec["profile"] not in rank.LEVEL_BY_NAME:
+    profile = spec["profile"]
+    if not isinstance(profile, str) or profile not in rank.LEVEL_BY_NAME:
         return False, "bad_profile"
+    floor = spec["min_score"]
+    if isinstance(floor, bool) or not isinstance(floor, int) or floor < 0 or floor > SCORE_MAX:
+        return False, "bad_floor"
+    limit = spec["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > limit_max:
+        return False, "bad_limit"
     return True, ""
 
 
@@ -43,24 +50,35 @@ def make_hit(record, profile, score):
     }
 
 
-def run(index, cache, spec, meter=None):
-    """Assemble the hits for a request."""
-    meter = meter if meter is not None else Meter()
+def _assemble(index, spec):
     name = spec["profile"]
     limit = spec["limit"]
     floor = spec["min_score"]
     level = rank.LEVEL_BY_NAME[name]
+    records = index["records"]
+    hits = []
+    for record_id in index.get("postings", {}).get(name, ()):
+        if len(hits) >= limit:
+            break
+        record = records[record_id]
+        score = rank.score_of(record, level)
+        if score < floor:
+            continue
+        hits.append(make_hit(record, name, score))
+    return hits
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(make_hit(record, name, rank.score_of(record, level)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+
+def run(index, cache, spec, meter=None):
+    """Assemble the hits for a request."""
+    meter = meter if meter is not None else Meter()
+    cached = cache.get(spec) if cache is not None else None
+    if cached is not None:
+        return [dict(hit) for hit in cached]
+    hits = _assemble(index, spec)
+    if cache is not None:
+        cache.put(spec, [dict(hit) for hit in hits])
+    meter.charge(len(hits))
+    return hits
 
 # --- contract diagnostics (appended) ---
 

@@ -39,14 +39,54 @@ def _is_int(value):
 
 def check(config):
     """Return ``(ok, reason)`` for a candidate configuration."""
+    if not isinstance(config, dict):
+        return False, "bad_config"
+    unknown = set(config) - _KEYS
+    if unknown:
+        return False, "bad_keys"
+    version = config.get("version", DEFAULTS["version"])
+    if not _is_int(version) or version != 2:
+        return False, "bad_version"
+    if "capacity" in config:
+        value = config["capacity"]
+        if not _is_int(value) or not 0 <= value <= CAPACITY_MAX:
+            return False, "bad_capacity"
+    if "top_n" in config:
+        value = config["top_n"]
+        if not _is_int(value) or not 1 <= value <= TOP_MAX:
+            return False, "bad_top_n"
+    if "limit_max" in config:
+        value = config["limit_max"]
+        if not _is_int(value) or not LIMIT_MIN <= value <= LIMIT_MAX_MAX:
+            return False, "bad_limit_max"
+    if "audit" in config:
+        value = config["audit"]
+        if not isinstance(value, bool):
+            return False, "bad_audit"
+    if "containers" in config:
+        value = config["containers"]
+        if not isinstance(value, (list, tuple)) or not value:
+            return False, "bad_containers"
+        for name in value:
+            if not isinstance(name, str) or name not in KINDS:
+                return False, "bad_containers"
     return True, ""
 
 
 def resolve(config=None):
-    """Return a fully resolved configuration."""
+    """Return a fully resolved configuration.
+
+    Raises :class:`ValueError` carrying the reason code when a candidate is not
+    a valid current-schema configuration.
+    """
+    if config is not None:
+        ok, reason = check(config)
+        if not ok:
+            raise ValueError(reason)
     merged = dict(DEFAULTS)
     if config is not None:
         merged.update(config)
+    merged["version"] = 2
     merged["containers"] = list(merged["containers"])
     return merged
 

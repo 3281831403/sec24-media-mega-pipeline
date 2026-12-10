@@ -14,29 +14,78 @@ V1_KEYS = frozenset({"version", "cache_size", "max_limit", "kinds", "trace"})
 V2_KEYS = frozenset(config_mod.DEFAULTS)
 
 
+def _check_v1(old):
+    """Return True when ``old`` is a well formed version one configuration."""
+    if set(old) - V1_KEYS:
+        return False
+    cache_size = old.get("cache_size", V1_DEFAULTS["cache_size"])
+    if isinstance(cache_size, bool) or not isinstance(cache_size, int):
+        return False
+    if not 0 <= cache_size <= config_mod.CAPACITY_MAX:
+        return False
+    max_limit = old.get("max_limit", V1_DEFAULTS["max_limit"])
+    if isinstance(max_limit, bool) or not isinstance(max_limit, int):
+        return False
+    if not config_mod.LIMIT_MIN <= max_limit <= config_mod.LIMIT_MAX_MAX:
+        return False
+    kinds = old.get("kinds", V1_DEFAULTS["kinds"])
+    if not isinstance(kinds, (list, tuple)) or not kinds:
+        return False
+    if any(not isinstance(name, str) or name not in config_mod.KINDS for name in kinds):
+        return False
+    if not isinstance(old.get("trace", V1_DEFAULTS["trace"]), bool):
+        return False
+    return True
+
+
 def from_v1(old):
     """Lift a version one configuration to the current schema."""
     if not isinstance(old, dict):
         raise ValueError("bad_config")
-    old["version"] = 2
-    old["capacity"] = old.get("cache_size", 8)
-    old["containers"] = old.get("kinds", list(config_mod.KINDS))
-    return old
+    version = old.get("version")
+    if version == 2:
+        return dict(old)
+    if version != 1:
+        raise ValueError("bad_version")
+    if not _check_v1(old):
+        raise ValueError("bad_config")
+    cache_size = old.get("cache_size", V1_DEFAULTS["cache_size"])
+    max_limit = old.get("max_limit", V1_DEFAULTS["max_limit"])
+    kinds = old.get("kinds", list(V1_DEFAULTS["kinds"]))
+    trace = old.get("trace", V1_DEFAULTS["trace"])
+    return {
+        "version": 2,
+        "capacity": cache_size,
+        "top_n": config_mod.DEFAULTS["top_n"],
+        "limit_max": max_limit,
+        "audit": trace,
+        "containers": list(kinds),
+    }
 
 
 def to_v1(new):
     """Lower a current configuration back to the version one shape."""
+    if not isinstance(new, dict):
+        raise ValueError("bad_config")
     return {
         "version": 1,
-        "cache": new.get("capacity"),
+        "cache_size": new.get("capacity"),
         "max_limit": new.get("limit_max"),
-        "kinds": new.get("containers"),
+        "kinds": list(new.get("containers", ())),
+        "trace": bool(new.get("audit", True)),
     }
 
 
 def migrate(value):
     """Migrate whichever schema ``value`` is written in."""
-    return from_v1(value)
+    if not isinstance(value, dict):
+        raise ValueError("bad_config")
+    version = detect_version(value)
+    if version == 1:
+        return from_v1(value)
+    if version == 2:
+        return dict(value)
+    raise ValueError("bad_version")
 
 
 def rollback(value):

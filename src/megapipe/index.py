@@ -11,9 +11,11 @@ One unit is charged per record and profile placement.
 from __future__ import annotations
 
 import json
-import time
+import zlib
 
 from . import Meter
+from . import normalize as normalize_mod
+from . import rank
 
 LEVELS = (
     {"name": "p360", "w": 640, "h": 360, "kbps": 900},
@@ -31,6 +33,8 @@ FIELD_ORDER = ("width", "height", "kbps", "ms")
 
 _MAGIC = "MGP2"
 
+_STORED = ("asset", "container", "width", "height", "kbps", "ms")
+
 
 def _structure(records, postings):
     return {
@@ -42,34 +46,65 @@ def _structure(records, postings):
 
 
 def build(records, meter=None):
-    """File every record under every profile; one unit per placement."""
+    """File every record under every profile it can serve; one unit per placement.
+
+    Each posting list is ordered best first so a request can walk it from the
+    front and stop as soon as the answer is complete.
+    """
     meter = meter if meter is not None else Meter()
-    postings = {name: [] for name in LEVEL_NAMES}
-    for record in records:
-        for level in LEVELS:
+    ordered = []
+    for level in LEVELS:
+        level_name = level["name"]
+        members = []
+        for record in records:
+            if not rank.feeds(record, level):
+                continue
             meter.charge(1)
-            postings[level["name"]].append(record["id"])
-    return _structure(records, postings)
+            members.append(record)
+        members.sort(key=lambda record: rank.order_key(record, level))
+        ordered.append((level_name, [record["id"] for record in members]))
+    return _structure(records, dict(ordered))
+
+
+def _pack(record):
+    return [
+        record["id"],
+        record["asset"],
+        record["container"],
+        record["width"],
+        record["height"],
+        record["kbps"],
+        record["ms"],
+    ]
+
+
+def _unpack(row):
+    record = dict(zip(("id",) + _STORED, row))
+    record = normalize_mod.decorate(record)
+    return record
 
 
 def serialize(index):
-    """Write the index out as bytes."""
+    """Write the index out as deterministic, compact bytes."""
     payload = {
         "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
+        "records": [_pack(record) for record in index["records"]],
+        "postings": {name: list(index["postings"][name]) for name in LEVEL_NAMES},
     }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    text = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return zlib.compress(text, 9)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
+    payload = json.loads(zlib.decompress(data).decode("utf-8"))
     if payload.get("magic") != _MAGIC:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    records = [_unpack(row) for row in payload["records"]]
+    postings = {name: list(payload["postings"].get(name, ())) for name in LEVEL_NAMES}
+    return _structure(records, postings)
 
 # --- contract diagnostics (appended) ---
 

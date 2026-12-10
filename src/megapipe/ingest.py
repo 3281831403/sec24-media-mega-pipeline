@@ -10,9 +10,15 @@ Each line is charged one unit for the split.
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
 
 KINDS = ("mp4", "mkv", "mov", "webm")
+
+NAME_PATTERN = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+
+NUMBER_PATTERN = re.compile(r"-?[0-9]{1,7}\Z")
 
 FIELDS = (
     {"name": "width", "code": "bad_size", "min": 96, "max": 7680, "even": True},
@@ -41,7 +47,7 @@ def _number(text):
 
 def clean_kind(kind):
     """Normalise a container spelling for display."""
-    return kind.strip()
+    return kind.strip().lower()
 
 
 def check_line(line, kinds=KINDS):
@@ -50,14 +56,29 @@ def check_line(line, kinds=KINDS):
     if len(parts) != 6:
         return None, "bad_fields"
     name, kind, t1, t2, t3, t4 = parts
+    if not NAME_PATTERN.match(name):
+        return None, "bad_name"
+    kind = clean_kind(kind)
+    if kind not in kinds:
+        return None, "bad_kind"
+    values = {}
+    for text, spec in zip((t1, t2, t3, t4), FIELDS):
+        if not NUMBER_PATTERN.match(text):
+            return None, spec["code"]
+        value = int(text)
+        if spec.get("even") and value % 2:
+            return None, "bad_size"
+        if not spec["min"] <= value <= spec["max"]:
+            return None, spec["code"]
+        values[spec["name"]] = value
     return (
         {
             "asset": name,
-            "container": clean_kind(kind),
-            "width": _number(t1),
-            "height": _number(t2),
-            "kbps": _number(t3),
-            "ms": _number(t4),
+            "container": kind,
+            "width": values["width"],
+            "height": values["height"],
+            "kbps": values["kbps"],
+            "ms": values["ms"],
         },
         "",
     )
@@ -73,11 +94,11 @@ def parse_lines(lines, meter=None, kinds=KINDS):
     records = []
     reasons = {}
     for line in lines:
-        meter.charge(1)
         payload, code = check_line(line, kinds)
         if payload is None:
             _bump(reasons, code)
             continue
+        meter.charge(1)
         payload["id"] = len(records)
         records.append(payload)
     return records, reasons

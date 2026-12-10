@@ -43,10 +43,10 @@ def build(lines, config=None, meter=None):
         "audit": audit_mod.AuditLog(),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "ingested": len(lines),
-            "duplicates": 0,
-            "rejected": 0,
+            "accepted": len(records),
+            "ingested": len(raw),
+            "duplicates": int(normalised.get("duplicates", 0)),
+            "rejected": sum(int(count) for count in reasons.values()),
             "reject_reasons": dict(reasons),
             "plans": 0,
             "candidates": 0,
@@ -66,6 +66,10 @@ def build(lines, config=None, meter=None):
 
 def plan(state, spec):
     """Answer one request; ``{"ok": bool, "hits": [...]}``."""
+    ok, reason = query_mod.validate(spec, query_mod.LIMIT_MAX)
+    if not ok:
+        _note(state, "refuse", {"reason": reason})
+        return {"ok": False, "hits": [], "reason": reason}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["plans"] += 1
     state["stats"]["candidates"] += len(hits)
